@@ -1,0 +1,42 @@
+name: site-check
+
+# 每小时第 3 分钟巡检（cron 为 UTC，分钟位与北京时间一致）
+on:
+  schedule:
+    - cron: '3 * * * *'
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: site-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: 执行巡检
+        env:
+          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
+        run: python3 check_sites.py
+
+      - name: 提交巡检记录
+        run: |
+          git config user.name  "site-monitor-bot"
+          git config user.email "site-monitor-bot@users.noreply.github.com"
+          git add -A
+          if git diff --staged --quiet; then
+            echo "无变化，跳过提交"
+          else
+            git commit -m "log $(date -u '+%Y-%m-%dT%H:%M:%SZ') [skip ci]"
+            git push
+          fi
