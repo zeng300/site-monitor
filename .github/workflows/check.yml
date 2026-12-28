@@ -27,7 +27,7 @@ jobs:
       - name: 执行巡检（带告警）
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: python3 check_sites.py
+        run: python3 run_check.py
 
       - name: 提交巡检记录
         run: |
