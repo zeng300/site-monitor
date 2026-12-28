@@ -24,10 +24,12 @@ jobs:
         with:
           persist-credentials: true
 
+      # 试用期静默：只巡检+落日志，不推 ntfy/微信，避免与平台任务重复告警。
+      # 正式接管后去掉 --no-notify 即可开启推送。
       - name: 执行巡检
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: python3 check_sites.py
+        run: python3 check_sites.py --no-notify
 
       - name: 提交巡检记录
         run: |
