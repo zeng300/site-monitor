@@ -1,0 +1,59 @@
+{
+  "note": "站点巡检基线。App Store 站点用 iTunes Lookup 接口比对关键字段（名称/开发者/价格/是否在架），不比对页面指纹与评分评论；落地页用正文去标签后 md5 前 12 位做指纹。2026-12-26 15:20 按用户要求恢复迹源、顺捷监测，并新增 hongzhiapp 站；顺捷恢复后页面已改版，基线按当前线上内容重置。",
+  "sites": [
+    {
+      "name": "App Store·原值数据恢复",
+      "url": "https://apps.apple.com/cn/app/%E5%8E%9F%E5%80%BC%E6%95%B0%E6%8D%AE%E6%81%A2%E5%A4%8D/id6758970876",
+      "check_mode": "itunes_api",
+      "api": "https://itunes.apple.com/lookup?id=6758970876&country=cn",
+      "baseline": {
+        "track_name": "原值数据恢复",
+        "seller_name": "建辉 张",
+        "price": 0.0,
+        "version_at_setup": "1.0.6"
+      }
+    },
+    {
+      "name": "落地页·迹源数据恢复（wujietoushi）",
+      "url": "http://wvwwj.wujietoushi.com/",
+      "resumed_at": "2026-12-26 15:20",
+      "resume_note": "用户要求恢复监测；恢复时站点已回到 200，内容与 12-22 基线逐字一致（1378 字 / 5c4b0e64b921）",
+      "allow_hosts": ["wujietoushi.com"],
+      "must_titles": ["微信数据恢复"],
+      "title_is_hard": false,
+      "must_keywords": ["迹源数据恢复", "手机照片恢复", "微信聊天记录恢复"],
+      "keyword_is_hard": true,
+      "text_len_range": [900, 2200],
+      "md5": "5c4b0e64b921",
+      "text_len": 1378
+    },
+    {
+      "name": "落地页·顺捷恢复管家（lengyankj）",
+      "url": "https://wvwpcly.lengyankj.com/",
+      "resumed_at": "2026-12-26 15:20",
+      "resume_note": "用户要求恢复监测；恢复时站点已回到 200。注意：该站 CDN 节点间存在两版页面——原始版 2386 字 / 46eeb547dd83（源站 last-modified 2026-12-04）与另一版 2489 字 / 8f054e7b450b，2026-12-26 15:20~15:52 曾短时返回后者，16:03 起又稳定回原始版。基线以原始版为准，另一版列入 alt_md5 免误报",
+      "allow_hosts": ["lengyankj.com"],
+      "must_titles": ["微信好友恢复"],
+      "title_is_hard": false,
+      "must_keywords": ["顺捷恢复管家", "微信好友恢复", "数据恢复"],
+      "keyword_is_hard": true,
+      "text_len_range": [1500, 3500],
+      "md5": "46eeb547dd83",
+      "alt_md5": ["8f054e7b450b"],
+      "text_len": 2386
+    },
+    {
+      "name": "落地页·迹源数据恢复（hongzhiapp 新站）",
+      "url": "https://wvwpc.hongzhiapp.com/",
+      "baseline_set_at": "2026-12-26 15:20",
+      "allow_hosts": ["hongzhiapp.com"],
+      "must_titles": ["微信数据恢复"],
+      "title_is_hard": false,
+      "must_keywords": ["迹源数据恢复", "手机数据恢复", "一次性收费"],
+      "keyword_is_hard": true,
+      "text_len_range": [1400, 3200],
+      "md5": "655f88458f29",
+      "text_len": 2078
+    }
+  ]
+}
