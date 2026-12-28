@@ -1,9 +1,9 @@
 name: site-check
 
-# 每 6 分钟巡检一次（cron 为 UTC；分钟位与北京时间无关，按 UTC 分钟间隔触发）
+# 每小时第 3 分钟巡检（cron 为 UTC，分钟位与北京时间一致；由 cron-job.org 准点触发）
 on:
   schedule:
-    - cron: '*/6 * * * *'
+    - cron: '3 * * * *'
   workflow_dispatch:
   push:
 
@@ -24,12 +24,10 @@ jobs:
         with:
           persist-credentials: true
 
-      # 试用期静默：只巡检+落日志，不推 ntfy/微信，避免与平台任务重复告警。
-      # 正式接管后去掉 --no-notify 即可开启推送。
-      - name: 执行巡检
+      - name: 执行巡检（带告警）
         env:
           SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
-        run: python3 check_sites.py --no-notify
+        run: python3 check_sites.py
 
       - name: 提交巡检记录
         run: |
