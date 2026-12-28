@@ -1,9 +1,9 @@
 name: site-check
 
-# 每小时第 3 分钟巡检（cron 为 UTC，分钟位与北京时间一致）
+# 每 6 分钟巡检一次（cron 为 UTC；分钟位与北京时间无关，按 UTC 分钟间隔触发）
 on:
   schedule:
-    - cron: '3 * * * *'
+    - cron: '*/6 * * * *'
   workflow_dispatch:
   push:
 
