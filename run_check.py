@@ -10,23 +10,130 @@
    而正常站点每轮都会出现在结果里，导致 active 告警永远无法转为已恢复
    （已造成 2026-12-29 07:04 迹源新站硬故障恢复后台账仍挂 active）。
    现改为「该站点本轮等级为 OK 才算恢复」，恢复后写入 resolved 并推一条已恢复。
+4. 新增「节点劣化」升级判定：同一站点 3 小时内 HARD ≥2 次即升级告警（优先级 5）。
+5. 新增故障截图：HARD 时用 headless Chrome 抓一张访客视角截图，存 shots/ 随仓库提交。
 """
+import json
+import os
+import re
+import shutil
+import subprocess
 import sys
+from datetime import datetime, timedelta
 
 import check_sites as cs
 
 PREFIX = "【GitHub】"
+
+SHOT_DIR = os.path.join(cs.BASE_DIR, "shots")
+HARD_HISTORY = os.path.join(cs.BASE_DIR, "hard_history.json")
+ESCALATE_WINDOW_HOURS = 3
+ESCALATE_HARD_COUNT = 2
+
+
+def _find_browser():
+    cands = [os.environ.get("CHROME_BIN"), "google-chrome", "google-chrome-stable",
+             "chromium", "chromium-browser"]
+    for b in cands:
+        if b and shutil.which(b):
+            return shutil.which(b)
+    return None
+
+
+def _slug(url):
+    host = re.sub(r"^https?://", "", url or "").split("/")[0]
+    return re.sub(r"[^0-9A-Za-z]+", "_", host).strip("_") or "site"
+
+
+def capture_shot(url, slug, ts):
+    """headless 截图，返回相对仓库根的路径（失败返回 None）。"""
+    exe = _find_browser()
+    if not exe:
+        return None
+    try:
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        out = os.path.join(SHOT_DIR, f"{slug}_{ts}.png")
+        cmd = [exe, "--headless=new", "--no-sandbox", "--disable-gpu",
+               "--hide-scrollbars", "--window-size=1280,900",
+               "--virtual-time-budget=8000", "--screenshot=" + out, url]
+        subprocess.run(cmd, capture_output=True, timeout=90)
+        if os.path.exists(out) and os.path.getsize(out) > 2000:
+            return os.path.join("shots", os.path.basename(out))
+    except Exception:  # noqa
+        pass
+    return None
+
+
+def record_hard(name, detail, now_dt):
+    """登记一次 HARD，返回 3 小时窗口内的次数与时间点。"""
+    try:
+        hist = json.load(open(HARD_HISTORY, encoding="utf-8"))
+    except Exception:  # noqa
+        hist = {}
+    cutoff = now_dt - timedelta(hours=ESCALATE_WINDOW_HOURS)
+    keep = []
+    for it in hist.get(name, []):
+        try:
+            t = datetime.strptime(it.get("ts", ""), "%Y-%m-%d %H:%M:%S")
+        except Exception:  # noqa
+            continue
+        if t >= cutoff:
+            keep.append(it)
+    keep.append({"ts": now_dt.strftime("%Y-%m-%d %H:%M:%S"), "detail": detail[:300]})
+    hist[name] = keep
+    try:
+        json.dump(hist, open(HARD_HISTORY, "w", encoding="utf-8"),
+                  ensure_ascii=False, indent=2)
+    except Exception:  # noqa
+        pass
+    return len(keep), [x["ts"] for x in keep]
 
 
 def notify(title, msg):
     """仅 ntfy 单通道推送，返回 (是否成功, 说明)。"""
     if not title.startswith(("【豆包】", PREFIX)):
         title = PREFIX + title
-    p = 5 if ("⚠️" in title or "硬故障" in title) else 4
+    p = 5 if ("⚠️" in title or "🚨" in title or "硬故障" in title or "节点劣化" in title) else 4
     return cs.push_ntfy(title, msg, p)
 
 
+def _enrich(r, now_dt):
+    """给 HARD 结果补上升级判定与截图。"""
+    if r.get("level") != "HARD":
+        return
+    cnt, ts_list = record_hard(r["name"], "；".join(r.get("findings", [])), now_dt)
+    r["hard_count_3h"] = cnt
+    r["hard_ts"] = ts_list
+    if cnt >= ESCALATE_HARD_COUNT:
+        r["escalation"] = {"label": "节点劣化", "count": cnt,
+                           "window_hours": ESCALATE_WINDOW_HOURS}
+    shot = capture_shot(r.get("url"), _slug(r.get("url")), now_dt.strftime("%Y%m%d_%H%M%S"))
+    if shot:
+        r["shot"] = shot
+
+
+def _esc_body(r, now):
+    e = r.get("escalation", {})
+    lines = [
+        "【升级告警·节点劣化】",
+        f"站点：{r['name']}",
+        f"URL：{r.get('url')}",
+        f"判定：{e.get('window_hours')}小时窗口内第 {e.get('count')} 次硬故障（阈值 ≥2 次）",
+        f"历史时间点：{'、'.join(r.get('hard_ts', []))}",
+        f"本轮现象：{'；'.join(r.get('findings', []))}",
+    ]
+    if r.get("shot"):
+        lines.append(f"截图：{r['shot']}")
+    lines += [f"发现时间：{now}",
+              "建议：优先怀疑 CDN/源站节点劣化，联系服务商或临时切换落地页，勿只当作网络抖动"]
+    return "\n".join(lines)
+
+
 def reconcile_alerts(results, now):
+    now_dt = datetime.now()
+    for r in results:
+        _enrich(r, now_dt)
+
     st = cs.load_alerts()
     active = st.get("active", [])
     pushed, notes = [], []
@@ -42,22 +149,40 @@ def reconcile_alerts(results, now):
             hit["rounds"] = hit.get("rounds", 1) + 1
             hit["level"] = r["level"]
             hit.pop("wechat_ok", None)
-            notes.append(f"{name} 持续异常第 {hit['rounds']} 次，不重复推送")
+            if r.get("shot"):
+                hit["last_shot"] = r["shot"]
+            if r.get("escalation") and not hit.get("escalated"):
+                ok, detail = notify(f"🚨节点劣化｜{name}｜3小时内第{r['escalation']['count']}次硬故障",
+                                    _esc_body(r, now))
+                hit["escalated"] = True
+                pushed.append(f"{name}（升级·节点劣化）ntfy={ok}")
+                notes.append(detail)
+            else:
+                notes.append(f"{name} 持续异常第 {hit['rounds']} 次，不重复推送")
             continue
-        typ = "硬故障" if r["level"] == "HARD" else "内容变化"
-        title = f"⚠️站点告警｜{name}｜{typ}"
-        body = "\n".join([
-            f"站点：{name}",
-            f"URL：{r.get('url')}",
-            f"类型：{typ}",
-            f"现象：{'；'.join(r.get('findings', [])) or '见脚本输出'}",
-            f"发现时间：{now}",
-            "建议：立即人工打开页面确认，必要时暂停投放或切换落地页",
-        ])
+
+        if r.get("escalation"):
+            typ = "节点劣化"
+            title = f"🚨节点劣化｜{name}｜3小时内第{r['escalation']['count']}次硬故障"
+            body = _esc_body(r, now)
+        else:
+            typ = "硬故障" if r["level"] == "HARD" else "内容变化"
+            title = f"⚠️站点告警｜{name}｜{typ}"
+            body = "\n".join([
+                f"站点：{name}",
+                f"URL：{r.get('url')}",
+                f"类型：{typ}",
+                f"现象：{'；'.join(r.get('findings', [])) or '见脚本输出'}",
+                f"截图：{r.get('shot') or '未取到'}",
+                f"发现时间：{now}",
+                "建议：立即人工打开页面确认，必要时暂停投放或切换落地页",
+            ])
         ok, detail = notify(title, body)
         active.append({"site": name, "url": r.get("url"), "level": r["level"],
                        "first_seen": now, "last_seen": now, "rounds": 1,
-                       "ntfy_ok": ok})
+                       "ntfy_ok": ok,
+                       "escalated": bool(r.get("escalation")),
+                       "last_shot": r.get("shot")})
         pushed.append(f"{name}（{typ}）ntfy={ok}")
         notes.append(detail)
 
