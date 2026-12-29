@@ -24,9 +24,8 @@ jobs:
         with:
           persist-credentials: true
 
+      # 推送通道仅 ntfy；微信（Server酱）通道已于 2026-12-29 注销
       - name: 执行巡检（带告警）
-        env:
-          SERVERCHAN_SENDKEY: ${{ secrets.SERVERCHAN_SENDKEY }}
         run: python3 run_check.py
 
       - name: 提交巡检记录
