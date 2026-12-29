@@ -4,6 +4,7 @@
 
 只影响 GitHub 侧（平台侧仍跑本地 check_sites.py），差异如下：
 1. 推送通道只保留 ntfy；微信（Server酱）通道已于 2026-12-29 注销，不再调用。
+   并把 cs.push_wechat 置为不可用的空实现，即使被误调也不会发出任何请求。
 2. 告警标题统一加【GitHub】前缀，与平台侧【豆包】前缀区分。
 3. 修复告警台账的恢复判定：原实现用「站点是否出现在本轮结果里」判断，
    而正常站点每轮都会出现在结果里，导致 active 告警永远无法转为已恢复
@@ -80,6 +81,12 @@ def reconcile_alerts(results, now):
     return pushed, notes
 
 
+def _wechat_disabled(*args, **kwargs):
+    """微信推送功能已注销（2026-12-29）：即使被误调用也不会发出任何请求。"""
+    return False, "微信通道已注销"
+
+
+cs.push_wechat = _wechat_disabled
 cs.notify = notify
 cs.reconcile_alerts = reconcile_alerts
 
