@@ -12,19 +12,25 @@
    现改为「该站点本轮等级为 OK 才算恢复」，恢复后写入 resolved 并推一条已恢复。
 4. 新增「节点劣化」升级判定：同一站点 3 小时内 HARD ≥2 次即升级告警（优先级 5）。
 5. 新增故障取证：HARD 时用 headless Chrome 抓一张访客视角截图，存 shots/ 随仓库提交。
-6. 取证兜底（2026-12-29 补）：站点连接超时时 Chrome 会卡在等待网络被 kill、出不来图
-   （12-29 12:04 wujietoushi 实盘即此情况，shots/ 为空）。现将截图超时压到 30s，
-   截图失败时自动落一份同名 .txt 取证文件（DNS / TCP / curl 探测结果 + 本轮 findings），
-   保证任何故障都留得下证据。
+6. 截图改成真截屏（2026-12-29 二次改）：原 `--screenshot` 命令要等页面加载完成才落图，
+   站点连接超时时 Chrome 卡在等网络被杀、出不来图（12-29 12:04 wujietoushi 实盘即此情况，
+   shots/ 为空）。现改为经 DevTools 协议（CDP）连接本机 Chrome：发起导航后不等 load 完成，
+   到点直接 Page.captureScreenshot 抓当前合成画面，任何状态下都能落一张真实 PNG。
+   导航挂起时 Page.navigate 不回响应，故导航用「只发不收」；页面正文探针超时则跳过额外等待。
+   CDP 通道本身不可用时退回老式 --screenshot；仍失败才写同名 .txt 网络探测取证。
 """
+import base64
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.request
 from datetime import datetime, timedelta
 
 import check_sites as cs
@@ -51,14 +57,202 @@ def _slug(url):
     return re.sub(r"[^0-9A-Za-z]+", "_", host).strip("_") or "site"
 
 
+class _WS:
+    """极简 WebSocket 客户端（仅用于连本机 Chrome 的 DevTools 端口，纯标准库）。"""
+
+    def __init__(self, url, timeout=6):
+        # ws://127.0.0.1:PORT/devtools/page/XXXX
+        rest = url.split("://", 1)[1]
+        hostport, path = rest.split("/", 1)
+        host, port = hostport.split(":")
+        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        self.sock.settimeout(timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = (
+            "GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n" % (path, hostport, key)
+        )
+        self.sock.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise IOError("ws handshake closed")
+            buf += chunk
+        head, self.buf = buf.split(b"\r\n\r\n", 1)
+        if b"101" not in head.split(b"\r\n")[0]:
+            raise IOError("ws handshake failed: %r" % head[:120])
+
+    def send(self, text):
+        payload = text.encode()
+        n = len(payload)
+        mask = os.urandom(4)
+        if n < 126:
+            hdr = struct.pack("!BB", 0x81, 0x80 | n)
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 0x80 | 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(hdr + mask + masked)
+
+    def _read_exact(self, n):
+        out = self.buf
+        while len(out) < n:
+            chunk = self.sock.recv(max(65536, n - len(out)))
+            if not chunk:
+                raise IOError("ws closed")
+            out += chunk
+        self.buf = out[n:]
+        return out[:n]
+
+    def recv(self):
+        parts = []
+        while True:
+            b0, b1 = self._read_exact(2)
+            fin = b0 & 0x80
+            ln = b1 & 0x7F
+            if ln == 126:
+                ln = struct.unpack("!H", self._read_exact(2))[0]
+            elif ln == 127:
+                ln = struct.unpack("!Q", self._read_exact(8))[0]
+            masked = b1 & 0x80
+            mask = self._read_exact(4) if masked else None
+            data = self._read_exact(ln) if ln else b""
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            parts.append(data)
+            if fin:
+                return b"".join(parts)
+
+    def post(self, method, params=None):
+        """只发不收：导航到挂起站点时 Page.navigate 不会回响应。"""
+        self.send(json.dumps({"id": int(time.time() * 1000000) % 100000000,
+                              "method": method, "params": params or {}}))
+
+    def call(self, method, params=None, want_id=None, timeout=25):
+        mid = want_id or int(time.time() * 1000) % 1000000
+        self.send(json.dumps({"id": mid, "method": method, "params": params or {}}))
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            msg = json.loads(self.recv().decode())
+            if msg.get("id") == mid:
+                return msg
+        raise IOError("cdp timeout on %s" % method)
+
+    def close(self):
+        try:
+            self.sock.close()
+        except Exception:
+            pass
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+def _cdp_shot(exe, url, out, wait_s=8, extra_wait_s=14):
+    """真实截图：导航后等到时间点就抓当前画面，不等 load 完成。返回 (ok, info)。"""
+    port = _free_port()
+    prof = tempfile.mkdtemp(prefix="chr-")
+    cmd = [exe, "--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+           "--hide-scrollbars", "--mute-audio", "--no-first-run", "--disable-extensions",
+           "--window-size=1280,900", "--user-data-dir=" + prof,
+           "--remote-debugging-port=%d" % port, "about:blank"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ws = None
+    try:
+        wsurl = None
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:%d/json/list" % port, timeout=1) as r:
+                    for t in json.loads(r.read().decode()):
+                        if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                            wsurl = t["webSocketDebuggerUrl"]
+                            break
+                if wsurl:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        if not wsurl:
+            return False, {"error": "devtools 未就绪"}
+
+        ws = _WS(wsurl)
+        ws.call("Page.enable")
+        try:
+            ws.call("Emulation.setDeviceMetricsOverride",
+                    {"width": 1280, "height": 900, "deviceScaleFactor": 1, "mobile": False})
+        except Exception:
+            pass
+        t0 = time.time()
+        ws.post("Page.navigate", {"url": url})
+
+        state = {}
+        def probe():
+            try:
+                r = ws.call("Runtime.evaluate", {"expression":
+                    "JSON.stringify({rs:document.readyState,t:document.title,"
+                    "n:(document.body?document.body.innerText:'').length})",
+                    "returnByValue": True}, timeout=6)
+                return json.loads(r["result"]["result"]["value"])
+            except Exception:
+                return {}
+
+        time.sleep(wait_s)
+        state = probe()
+        if state and not state.get("n"):
+            time.sleep(extra_wait_s)
+            state = probe() or state
+        try:
+            ws.call("Page.stopLoading", timeout=3)
+        except Exception:
+            pass
+        res = ws.call("Page.captureScreenshot", {"format": "png", "fromSurface": True}, timeout=20)
+        data = res.get("result", {}).get("data")
+        if not data:
+            return False, {"error": "capture 无数据", "state": state}
+        raw = base64.b64decode(data)
+        if len(raw) < 1000:
+            return False, {"error": "截图过小 %d B" % len(raw), "state": state}
+        with open(out, "wb") as f:
+            f.write(raw)
+        return True, {"bytes": len(raw), "elapsed": round(time.time() - t0, 1),
+                      "readyState": state.get("rs"), "textLen": state.get("n"),
+                      "title": (state.get("t") or "")[:40]}
+    except Exception as e:  # noqa
+        return False, {"error": "%s: %s" % (type(e).__name__, e)}
+    finally:
+        if ws:
+            ws.close()
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+
+
+LAST_SHOT_INFO = {}
+
+
 def capture_shot(url, slug, ts):
-    """headless 截图，返回相对仓库根的路径（失败返回 None）。"""
+    """真实截图：经 DevTools 协议到点抓当前画面，返回相对仓库根的路径（失败返回 None）。"""
     exe = _find_browser()
     if not exe:
         return None
+    os.makedirs(SHOT_DIR, exist_ok=True)
+    out = os.path.join(SHOT_DIR, f"{slug}_{ts}.png")
+    ok, info = _cdp_shot(exe, url, out)
+    LAST_SHOT_INFO.clear()
+    LAST_SHOT_INFO.update(info if isinstance(info, dict) else {})
+    if ok and os.path.exists(out) and os.path.getsize(out) > 2000:
+        return os.path.join("shots", os.path.basename(out))
+    # 兜底：CDP 通道不可用时退回老式 --screenshot
     try:
-        os.makedirs(SHOT_DIR, exist_ok=True)
-        out = os.path.join(SHOT_DIR, f"{slug}_{ts}.png")
         cmd = [exe, "--headless=new", "--no-sandbox", "--disable-gpu",
                "--disable-dev-shm-usage", "--hide-scrollbars",
                "--window-size=1280,900", "--virtual-time-budget=6000",
@@ -144,7 +338,7 @@ def write_evidence(r, slug, ts, now):
             f"3 小时内硬故障次数：{r.get('hard_count_3h', 1)}"
             f"（历史时间点：{'、'.join(r.get('hard_ts', [])) or '-'}）",
             "",
-            "说明：headless 截图未取到（站点连接超时/加载挂起时 Chrome 不会落图），以本文件作为本轮取证。",
+            "说明：截图未取到（CDP 与 --screenshot 两条通道都失败），以本文件作为本轮取证。",
             "",
             "— 网络探测 —",
         ]
@@ -162,6 +356,8 @@ def _evidence_line(r):
         return "取证：截图未取到，文本取证也失败"
     if r.get("shot_kind") == "txt":
         return f"取证文件（截图未取到，已留文本证据）：{p}"
+    if r.get("shot_blank"):
+        return f"截图（白屏：页面未渲染出任何内容）：{p}"
     return f"截图：{p}"
 
 
@@ -214,6 +410,8 @@ def _enrich(r, now_dt):
     if shot:
         r["shot"] = shot
         r["shot_kind"] = "png"
+        if not LAST_SHOT_INFO.get("textLen"):
+            r["shot_blank"] = True
     else:
         ev = write_evidence(r, slug, ts, now_dt.strftime("%Y-%m-%d %H:%M:%S UTC"))
         if ev:
