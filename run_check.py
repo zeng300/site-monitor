@@ -11,14 +11,20 @@
    （已造成 2026-12-29 07:04 迹源新站硬故障恢复后台账仍挂 active）。
    现改为「该站点本轮等级为 OK 才算恢复」，恢复后写入 resolved 并推一条已恢复。
 4. 新增「节点劣化」升级判定：同一站点 3 小时内 HARD ≥2 次即升级告警（优先级 5）。
-5. 新增故障截图：HARD 时用 headless Chrome 抓一张访客视角截图，存 shots/ 随仓库提交。
+5. 新增故障取证：HARD 时用 headless Chrome 抓一张访客视角截图，存 shots/ 随仓库提交。
+6. 取证兜底（2026-12-29 补）：站点连接超时时 Chrome 会卡在等待网络被 kill、出不来图
+   （12-29 12:04 wujietoushi 实盘即此情况，shots/ 为空）。现将截图超时压到 30s，
+   截图失败时自动落一份同名 .txt 取证文件（DNS / TCP / curl 探测结果 + 本轮 findings），
+   保证任何故障都留得下证据。
 """
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta
 
 import check_sites as cs
@@ -54,14 +60,109 @@ def capture_shot(url, slug, ts):
         os.makedirs(SHOT_DIR, exist_ok=True)
         out = os.path.join(SHOT_DIR, f"{slug}_{ts}.png")
         cmd = [exe, "--headless=new", "--no-sandbox", "--disable-gpu",
-               "--hide-scrollbars", "--window-size=1280,900",
-               "--virtual-time-budget=8000", "--screenshot=" + out, url]
-        subprocess.run(cmd, capture_output=True, timeout=90)
+               "--disable-dev-shm-usage", "--hide-scrollbars",
+               "--window-size=1280,900", "--virtual-time-budget=6000",
+               "--screenshot=" + out, url]
+        subprocess.run(cmd, capture_output=True, timeout=30)
         if os.path.exists(out) and os.path.getsize(out) > 2000:
             return os.path.join("shots", os.path.basename(out))
     except Exception:  # noqa
         pass
     return None
+
+
+def _probe_network(url):
+    """对故障 URL 做 DNS / TCP / curl 三级探测，返回文本行列表（单步失败不影响整份取证）。"""
+    from urllib.parse import urlparse
+    lines = []
+    try:
+        u = urlparse(url)
+        host = u.hostname or ""
+        port = u.port or (443 if u.scheme == "https" else 80)
+    except Exception as e:  # noqa
+        return [f"URL 解析异常：{type(e).__name__}: {e}"]
+
+    ips = []
+    try:
+        t0 = time.time()
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        ips = sorted({i[4][0] for i in infos})
+        lines.append(f"DNS 解析：成功 -> {', '.join(ips)}（{(time.time() - t0) * 1000:.0f} ms）")
+    except Exception as e:  # noqa
+        lines.append(f"DNS 解析：失败 {type(e).__name__}: {e}")
+
+    for ip in ips[:3]:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(8)
+        t0 = time.time()
+        try:
+            s.connect((ip, port))
+            lines.append(f"TCP {ip}:{port} 连通（{(time.time() - t0) * 1000:.0f} ms）")
+        except Exception as e:  # noqa
+            lines.append(f"TCP {ip}:{port} 失败 {type(e).__name__}（{(time.time() - t0) * 1000:.0f} ms）")
+        finally:
+            try:
+                s.close()
+            except Exception:  # noqa
+                pass
+
+    if shutil.which("curl"):
+        try:
+            p = subprocess.run(
+                ["curl", "-sS", "-o", "/dev/null", "-L", "--max-time", "15",
+                 "-A", cs.UA, "-w",
+                 "http_code=%{http_code} time_total=%{time_total}s redirect=%{url_effective}",
+                 url],
+                capture_output=True, text=True, timeout=25)
+            out = (p.stdout or "").strip()
+            err = (p.stderr or "").strip().replace("\n", " ")[:200]
+            lines.append(f"curl 探测：{out or '无输出'}"
+                         + (f" | curl 退出码 {p.returncode}" if p.returncode else "")
+                         + (f" | stderr {err}" if err else ""))
+        except Exception as e:  # noqa
+            lines.append(f"curl 探测：异常 {type(e).__name__}: {e}")
+    else:
+        lines.append("curl 探测：跳过（无 curl）")
+    return lines
+
+
+def write_evidence(r, slug, ts, now):
+    """截图失败时落文本取证文件，返回相对仓库根的路径（失败返回 None）。"""
+    try:
+        os.makedirs(SHOT_DIR, exist_ok=True)
+        out = os.path.join(SHOT_DIR, f"{slug}_{ts}.txt")
+        lines = [
+            "站点监测 · 故障取证",
+            "=" * 40,
+            f"站点：{r.get('name')}",
+            f"URL：{r.get('url')}",
+            f"等级：{r.get('level')}",
+            f"检测时间：{now}（+8 为北京时间）",
+            f"HTTP 状态码：{r.get('http_code')}",
+            f"最终 URL：{r.get('final_url')}",
+            f"本轮判定：{'；'.join(r.get('findings', [])) or '未记录'}",
+            f"3 小时内硬故障次数：{r.get('hard_count_3h', 1)}"
+            f"（历史时间点：{'、'.join(r.get('hard_ts', [])) or '-'}）",
+            "",
+            "说明：headless 截图未取到（站点连接超时/加载挂起时 Chrome 不会落图），以本文件作为本轮取证。",
+            "",
+            "— 网络探测 —",
+        ]
+        lines += _probe_network(r.get("url") or "")
+        lines += ["", "— 本轮原始结果 —", json.dumps(r, ensure_ascii=False, indent=2)]
+        open(out, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+        return os.path.join("shots", os.path.basename(out))
+    except Exception:  # noqa
+        return None
+
+
+def _evidence_line(r):
+    p = r.get("shot")
+    if not p:
+        return "取证：截图未取到，文本取证也失败"
+    if r.get("shot_kind") == "txt":
+        return f"取证文件（截图未取到，已留文本证据）：{p}"
+    return f"截图：{p}"
 
 
 def record_hard(name, detail, now_dt):
@@ -98,7 +199,7 @@ def notify(title, msg):
 
 
 def _enrich(r, now_dt):
-    """给 HARD 结果补上升级判定与截图。"""
+    """给 HARD 结果补上升级判定与取证（截图优先，截图失败落文本取证）。"""
     if r.get("level") != "HARD":
         return
     cnt, ts_list = record_hard(r["name"], "；".join(r.get("findings", [])), now_dt)
@@ -107,9 +208,17 @@ def _enrich(r, now_dt):
     if cnt >= ESCALATE_HARD_COUNT:
         r["escalation"] = {"label": "节点劣化", "count": cnt,
                            "window_hours": ESCALATE_WINDOW_HOURS}
-    shot = capture_shot(r.get("url"), _slug(r.get("url")), now_dt.strftime("%Y%m%d_%H%M%S"))
+    slug = _slug(r.get("url"))
+    ts = now_dt.strftime("%Y%m%d_%H%M%S")
+    shot = capture_shot(r.get("url"), slug, ts)
     if shot:
         r["shot"] = shot
+        r["shot_kind"] = "png"
+    else:
+        ev = write_evidence(r, slug, ts, now_dt.strftime("%Y-%m-%d %H:%M:%S UTC"))
+        if ev:
+            r["shot"] = ev
+            r["shot_kind"] = "txt"
 
 
 def _esc_body(r, now):
@@ -123,7 +232,7 @@ def _esc_body(r, now):
         f"本轮现象：{'；'.join(r.get('findings', []))}",
     ]
     if r.get("shot"):
-        lines.append(f"截图：{r['shot']}")
+        lines.append(_evidence_line(r))
     lines += [f"发现时间：{now}",
               "建议：优先怀疑 CDN/源站节点劣化，联系服务商或临时切换落地页，勿只当作网络抖动"]
     return "\n".join(lines)
@@ -173,7 +282,7 @@ def reconcile_alerts(results, now):
                 f"URL：{r.get('url')}",
                 f"类型：{typ}",
                 f"现象：{'；'.join(r.get('findings', [])) or '见脚本输出'}",
-                f"截图：{r.get('shot') or '未取到'}",
+                _evidence_line(r),
                 f"发现时间：{now}",
                 "建议：立即人工打开页面确认，必要时暂停投放或切换落地页",
             ])
