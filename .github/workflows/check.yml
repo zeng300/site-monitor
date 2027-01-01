@@ -34,6 +34,7 @@ jobs:
         run: python3 follow_watch.py --max-minutes 30
 
       - name: 提交巡检记录
+        if: always()
         run: |
           git config user.name  "site-monitor-bot"
           git config user.email "site-monitor-bot@users.noreply.github.com"
