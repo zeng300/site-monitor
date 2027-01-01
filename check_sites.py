@@ -22,6 +22,21 @@ BLOCK_PATTERNS = [
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
+# —— 跨境链路加固（2027-01-01）——
+# 三个落地页共用同一台百度云加速节点（国内实测均解析到 42.81.31.35）。
+# 用 --resolve 固定 IP 可跳过跨境 DNS 冷解析抖动；若连接层失败（解析/建连/TLS 握手），
+# 自动回落真实 DNS 再试，避免节点换 IP 后误报成站点故障。
+PIN_IP_ENABLED = True
+NODE_IP = "42.81.31.35"
+PIN_IP = {h: NODE_IP for h in ("wvwpcly.lengyankj.com",
+                               "wvwwj.wujietoushi.com",
+                               "wvwpc.hongzhiapp.com")}
+
+# curl -w 模板：状态码与最终 URL + 分段耗时（毫秒级由 _parse_timing 换算）
+TIMING_FMT = ("%{http_code} %{url_effective}\t%{time_namelookup}\t%{time_connect}\t"
+              "%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t"
+              "%{size_download}\t%{remote_ip}")
+
 
 def normalize(html):
     t = re.sub(r"<script.*?</script>|<style.*?</style>", " ", html, flags=re.S | re.I)
@@ -29,35 +44,100 @@ def normalize(html):
     return re.sub(r"\s+", " ", t).strip()
 
 
+def _add_note(r, s):
+    old = (r.get("note") or "").strip()
+    r["note"] = (old + "；" + s) if old else s
+
+
+def _pin_args(url):
+    """落地页走固定 IP：返回 curl 的 --resolve 参数（无需固定时返回空列表）。"""
+    if not PIN_IP_ENABLED:
+        return []
+    try:
+        u = urllib.parse.urlparse(url)
+        host = (u.hostname or "").lower()
+        ip = PIN_IP.get(host)
+        if not ip:
+            return []
+        port = u.port or (443 if u.scheme == "https" else 80)
+        return ["--resolve", "%s:%d:%s" % (host, port, ip)]
+    except Exception:
+        return []
+
+
+def _parse_timing(s):
+    """解析 curl -w 输出为计时字典（dns/conn/tls/ttfb 换算成毫秒）。"""
+    t = {}
+    parts = (s or "").split("\t")
+    try:
+        code_s, final_url = parts[0].split(" ", 1)
+        t["final_url"] = final_url
+        if code_s.isdigit():
+            t["code"] = int(code_s)
+        for key, raw in zip(("dns_ms", "conn_ms", "tls_ms", "ttfb_ms"), parts[1:5]):
+            try:
+                t[key] = int(float(raw) * 1000)
+            except Exception:
+                pass
+        try:
+            t["total_s"] = round(float(parts[5]), 3)
+        except Exception:
+            pass
+        try:
+            t["size"] = int(float(parts[6]))
+        except Exception:
+            pass
+        if len(parts) > 7:
+            t["ip"] = parts[7].strip()
+    except Exception:
+        pass
+    return t
+
+
 def fetch(url, timeout, retries):
+    """抓取页面，返回 (code, final_url, body, err, timings)。"""
     last_err, code, final_url, body = None, None, url, ""
+    timings = {}
+    pin = PIN_IP_ENABLED
     for i in range(retries):
         tmp = tempfile.mktemp(suffix=".html")
-        cmd = ["curl", "-sL", "--compressed", "--max-time", str(timeout),
+        cmd = ["curl", "-sL", "--compressed", "--ipv4", "--max-time", str(timeout),
                "-A", UA, "-H", "Accept-Language: zh-CN,zh;q=0.9",
-               "-o", tmp, "-w", "%{http_code} %{url_effective}", url]
+               "-o", tmp, "-w", TIMING_FMT]
+        pinned = _pin_args(url) if pin else []
+        cmd += pinned + [url]
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
-            meta = (out.stdout or "").strip().split(" ", 1)
-            code = int(meta[0]) if meta and meta[0].isdigit() else None
-            final_url = meta[1] if len(meta) > 1 else url
+            meta = (out.stdout or "").strip()
+            if meta:
+                t = _parse_timing(meta)
+                if t:
+                    t["pinned_ip"] = bool(pinned)
+                    timings = t
+                    code = t.get("code")
+                    final_url = t.get("final_url") or url
             if os.path.exists(tmp):
                 body = open(tmp, "rb").read().decode("utf-8", "ignore")
                 os.remove(tmp)
-            if code and code not in (0,):
-                return code, final_url, body, None
-            last_err = f"curl 返回码 {out.returncode}"
+            if code:
+                return code, final_url, body, None, timings
+            last_err = "curl 返回码 %s" % out.returncode
+            if pinned and out.returncode in (6, 7, 28, 35):
+                # 固定 IP 可能已失效（节点换 IP），回落真实 DNS 再试
+                pin = False
+                timings["dns_fallback"] = True
+                last_err += "（固定 IP 未通，回落真实 DNS 重试）"
         except Exception as e:
-            last_err = f"{type(e).__name__}: {e}"
+            last_err = "%s: %s" % (type(e).__name__, e)
         time.sleep(2 * (i + 1))
-    return code, final_url, body, last_err or "请求失败"
+    return code, final_url, body, last_err or "请求失败", timings
 
 
 def fetch_json(url, timeout, retries):
     last_err, code, body = None, None, ""
     for i in range(retries):
         tmp = tempfile.mktemp(suffix=".json")
-        cmd = ["curl", "-sL", "--compressed", "--max-time", str(timeout), "-A", UA,
+        cmd = ["curl", "-sL", "--compressed", "--ipv4", "--max-time", str(timeout), "-A", UA,
                "-H", "Accept: application/json", "-o", tmp, "-w", "%{http_code}", url]
         try:
             out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 10)
@@ -245,7 +325,8 @@ def _append_run_log(summary):
             "sites": [
                 {"name": r.get("name"), "level": r.get("level"), "http_code": r.get("http_code"),
                  "text_len": r.get("text_len"), "version": r.get("version"),
-                 "findings": r.get("findings", []), "note": r.get("note", "")}
+                 "findings": r.get("findings", []), "note": r.get("note", ""),
+                 "timing": r.get("timing"), "recheck": r.get("recheck")}
                 for r in summary["results"]
             ],
         }
@@ -258,7 +339,7 @@ def _append_run_log(summary):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--json", action="store_true")
-    ap.add_argument("--timeout", type=int, default=20)
+    ap.add_argument("--timeout", type=int, default=25)
     ap.add_argument("--retries", type=int, default=3)
     ap.add_argument("--no-notify", action="store_true")
     args = ap.parse_args()
@@ -273,8 +354,10 @@ def main():
             results.append(check_itunes(item, args.timeout, args.retries))
             continue
         r = {"name": name, "url": url, "findings": [], "level": "OK"}
-        code, final_url, body, err = fetch(url, args.timeout, args.retries)
+        code, final_url, body, err, timings = fetch(url, args.timeout, args.retries)
         r.update(http_code=code, final_url=final_url)
+        if timings:
+            r["timing"] = timings
 
         if err or code is None:
             r["level"] = "HARD"
@@ -284,6 +367,24 @@ def main():
             r["findings"].append(f"HTTP {code}")
         else:
             text = normalize(body)
+            # 正文骤短复核：< 基线 30% 时当场再抓一次，两次都短才按原规则判定
+            short_th = int(float(item.get("text_len") or 0) * 0.3)
+            if short_th and len(text) < short_th:
+                first_len = len(text)
+                time.sleep(3)
+                c2, fu2, b2, err2, t2 = fetch(url, args.timeout, args.retries)
+                second_len = len(normalize(b2)) if (c2 and b2) else 0
+                r["recheck"] = {"first_len": first_len, "second_len": second_len,
+                                "verdict": "两次均偏短（需人工确认）", "timing2": t2}
+                if second_len >= short_th:
+                    body = b2
+                    text = normalize(b2)
+                    r["recheck"]["verdict"] = "传输截断（复核已恢复）"
+                    _add_note(r, "首次正文仅 %d 字，复核恢复到 %d 字，判为传输截断，不计为内容变化"
+                              % (first_len, second_len))
+                else:
+                    _add_note(r, "正文两次均偏短（%d / %d 字），按原规则判定"
+                              % (first_len, second_len))
             r["text_len"] = len(text)
             r["md5"] = hashlib.md5(text.encode()).hexdigest()[:12]
             title = (re.findall(r"<title[^>]*>(.*?)</title>", body, re.S | re.I) or [""])[0].strip()
@@ -315,7 +416,7 @@ def main():
                 r["level"] = "SOFT"
                 r["findings"].append(f"正文体量异常：{len(text)} 字（基线 {lo}~{hi}）")
             elif r["md5"] != item.get("md5") and r["md5"] in item.get("alt_md5", []) and r["level"] == "OK":
-                r["note"] = "命中已知变体指纹（CDN 多版本并存），不计为内容变化"
+                _add_note(r, "命中已知变体指纹（CDN 多版本并存），不计为内容变化")
             elif r["md5"] != item.get("md5") and r["level"] == "OK":
                 r["level"] = "SOFT"
                 r["findings"].append("正文指纹与基线不一致（内容有改动）")
