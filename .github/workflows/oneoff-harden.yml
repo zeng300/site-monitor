@@ -1,54 +1,15 @@
-name: oneoff-harden
+name: oneoff-harden（已废弃）
 
-on:
-  push:
-    paths:
-      - '.github/workflows/oneoff-harden.yml'
-  workflow_dispatch:
+# 2027-01-01 一次性加固工作流已废弃：加固版 check_sites.py 已直接提交到 main。
+# 本文件仅保留留痕，不挂自动触发，不会执行任何动作。
+on: workflow_dispatch
 
 permissions:
-  contents: write
-
-concurrency:
-  group: oneoff-harden
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  apply:
+  notice:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: 拉取加固版脚本并逐字节校验
-        run: |
-          set -euo pipefail
-          curl -fsSL "https://aka.doubaocdn.com/s/Z2UpWSmUDF" -o /tmp/check_sites.py
-          curl -fsSL "https://aka.doubaocdn.com/s/fsf9ZqXBzT" -o /tmp/run_check.py
-          got1="$(git hash-object /tmp/check_sites.py)"
-          got2="$(git hash-object /tmp/run_check.py)"
-          echo "check_sites.py $got1"
-          echo "run_check.py  $got2"
-          test "$got1" = "9cf34ae3d152fe13caa15c04f32d5c036e7e7ca4"
-          test "$got2" = "ac408af722f5b659e6920c5cbdffb32560ae314e"
-          cp /tmp/check_sites.py check_sites.py
-          cp /tmp/run_check.py run_check.py
-
-      - name: 语法自检
-        run: |
-          python3 -m py_compile check_sites.py run_check.py
-
-      - name: 提交加固版
-        run: |
-          set -euo pipefail
-          git config user.name "site-monitor-bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add check_sites.py run_check.py
-          git commit -m "跨境链路加固：固定IP跳过DNS、分段耗时入库、正文骤短复核、超时25s [skip ci]"
-          git push
-
-      - name: 移除一次性工作流
-        run: |
-          set -euo pipefail
-          git rm -q .github/workflows/oneoff-harden.yml
-          git commit -m "移除一次性加固工作流 [skip ci]"
-          git push
+      - name: 说明
+        run: echo "该一次性工作流已废弃，无任何操作。"
