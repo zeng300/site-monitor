@@ -17,7 +17,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -27,6 +27,11 @@ jobs:
       # 推送通道仅 ntfy；微信（Server酱）通道已于 2026-12-29 注销
       - name: 执行巡检（带告警）
         run: python3 run_check.py
+
+      # 发现 curl 28 后在同一 job 内追测 1~30 分钟，产出 incidents/（故障持续时长证据）
+      - name: 异常追踪（curl 28 后续分钟级复测）
+        if: always()
+        run: python3 follow_watch.py --max-minutes 30
 
       - name: 提交巡检记录
         run: |
